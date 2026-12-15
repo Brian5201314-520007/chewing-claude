@@ -1239,13 +1239,17 @@ impl ChewingTextService {
 
     fn get_selection_rect(&self, context: &ITfContext) -> Result<RECT> {
         let session = SelectionRect::new(context.clone()).into_object();
-        request_edit_session(
-            context,
-            self.tid,
-            session.as_interface(),
-            TF_ES_SYNC | TF_ES_READ,
-        );
-        Ok(session.rect())
+        // Both the request and the synchronous edit session have an HRESULT.
+        unsafe {
+            context
+                .RequestEditSession(self.tid, session.as_interface(), TF_ES_SYNC | TF_ES_READ)?
+                .ok()?;
+        }
+        let rect = session.rect();
+        if rect == RECT::default() {
+            bail!("No text extent for the current selection");
+        }
+        Ok(rect)
     }
 
     fn show_message(
@@ -1358,17 +1362,22 @@ impl ChewingTextService {
                     highlight_bg_color: color_s(&cfg.font_highlight_bg_color),
                     border_color: color_s(&cfg.cand_list_border_color),
                     selkey_color: color_s(&cfg.font_number_fg_color),
+                    selecting,
+                    image_dir: (cfg.show_panel_image
+                        && cfg.cand_per_row == 1
+                        && (1..=9).contains(&n))
+                    .then(|| cfg.panel_image_dir.clone()),
+                    panel_backdrop: cfg.panel_backdrop.clone(),
                     use_cursor: selecting && cfg.cursor_cand_list,
                     current_sel: 0,
                 });
 
-                candidate_list.show();
-
                 if let Ok(rect) = self.get_selection_rect(context) {
-                    candidate_list.set_position(rect.left, rect.bottom);
+                    candidate_list.set_position(rect);
                     // HACK set position again to use correct DPI setting
-                    candidate_list.set_position(rect.left, rect.bottom);
+                    candidate_list.set_position(rect);
                 }
+                candidate_list.show();
             }
 
             Ok(())

@@ -85,6 +85,12 @@ pub struct ChewingTsfConfig {
     pub cursor_cand_list: bool,
     #[serde(default = "default_always_show_candidates")]
     pub always_show_candidates: bool,
+    #[serde(default = "default_show_panel_image")]
+    pub show_panel_image: bool,
+    #[serde(default)]
+    pub panel_image_dir: String,
+    #[serde(default = "default_panel_backdrop")]
+    pub panel_backdrop: String,
     pub sort_candidates_by_frequency: bool,
     pub show_cand_with_space_key: bool,
     pub cycle_first_n_selects: i32,
@@ -121,6 +127,14 @@ fn default_always_show_candidates() -> bool {
     true
 }
 
+fn default_show_panel_image() -> bool {
+    true
+}
+
+fn default_panel_backdrop() -> String {
+    "translucent".to_owned()
+}
+
 impl Default for ChewingTsfConfig {
     fn default() -> Self {
         Self {
@@ -145,6 +159,9 @@ impl Default for ChewingTsfConfig {
             easy_symbols_with_shift_ctrl: false,
             cursor_cand_list: true,
             always_show_candidates: default_always_show_candidates(),
+            show_panel_image: default_show_panel_image(),
+            panel_image_dir: String::new(),
+            panel_backdrop: default_panel_backdrop(),
             sort_candidates_by_frequency: false,
             show_cand_with_space_key: false,
             cycle_first_n_selects: 0,
@@ -345,6 +362,15 @@ impl Config {
             if let Ok(value) = reg_get_bool(&key, "AlwaysShowCandidates") {
                 cfg.always_show_candidates = value;
             }
+            if let Ok(value) = reg_get_bool(&key, "ShowPanelImage") {
+                cfg.show_panel_image = value;
+            }
+            if let Ok(value) = key.get_string("PanelImageDir") {
+                cfg.panel_image_dir = value;
+            }
+            if let Ok(value) = key.get_string("PanelBackdrop") {
+                cfg.panel_backdrop = value;
+            }
             if let Ok(value) = reg_get_bool(&key, "SortCandidatesByFrequency") {
                 cfg.sort_candidates_by_frequency = value;
             }
@@ -510,6 +536,9 @@ impl Config {
             "AlwaysShowCandidates",
             chewing_tsf.always_show_candidates,
         );
+        let _ = reg_set_bool(&key, "ShowPanelImage", chewing_tsf.show_panel_image);
+        let _ = key.set_string("PanelImageDir", &chewing_tsf.panel_image_dir);
+        let _ = key.set_string("PanelBackdrop", &chewing_tsf.panel_backdrop);
         let _ = reg_set_bool(
             &key,
             "SortCandidatesByFrequency",
@@ -798,6 +827,29 @@ mod test {
             .remove("always_show_candidates");
         let legacy: ChewingTsfConfig = serde_json::from_value(value).unwrap();
         assert!(legacy.always_show_candidates);
+    }
+
+    #[test]
+    fn panel_options_round_trip_and_default_for_older_configs() {
+        let cfg = ChewingTsfConfig {
+            show_panel_image: false,
+            panel_image_dir: r"D:\圖".into(),
+            panel_backdrop: "acrylic".into(),
+            ..Default::default()
+        };
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ChewingTsfConfig>(value.clone()).unwrap(),
+            cfg
+        );
+        for key in ["show_panel_image", "panel_image_dir", "panel_backdrop"] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: ChewingTsfConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy, ChewingTsfConfig::default());
+        assert!(legacy.show_panel_image);
+        assert!(legacy.panel_image_dir.is_empty());
+        assert_eq!(legacy.panel_backdrop, "translucent");
     }
 
     #[test]

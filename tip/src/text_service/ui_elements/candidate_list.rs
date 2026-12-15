@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Kan-Ru Chen
 
+mod panel_image;
+
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -11,53 +13,57 @@ use chewing::input::keysym::{Keysym, SYM_DOWN, SYM_LEFT, SYM_RETURN, SYM_RIGHT, 
 use log::error;
 use scoped_error::expect_error;
 use taffy::{
+    JustifyContent, Line, Position,
     geometry::{Rect as TaffyRect, Size as TaffySize},
-    prelude::{auto, length, AlignItems, Display, FlexDirection, Style},
+    prelude::{AlignItems, Display, FlexDirection, Style, auto, length},
     style_helpers::{line, repeat, span},
     tree::NodeId,
-    JustifyContent, Line, Position,
 };
 use windows::Win32::{
-    Foundation::{E_FAIL, E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM},
+    Foundation::{
+        E_FAIL, E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
+    },
     Graphics::{
         Direct2D::{
-            Common::D2D1_COLOR_F, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1,
-            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            Common::D2D1_COLOR_F, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory,
+            ID2D1DeviceContext, ID2D1Factory1,
         },
         DirectComposition::IDCompositionTarget,
-        DirectWrite::{DWriteCreateFactory, IDWriteFactory1, DWRITE_FACTORY_TYPE_SHARED},
+        DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory1},
         Dxgi::{
-            Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGISwapChain1, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG,
+            Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_PRESENT, DXGI_SWAP_CHAIN_FLAG, IDXGISwapChain1,
         },
-        Gdi::{BeginPaint, EndPaint, PAINTSTRUCT},
+        Gdi::{
+            BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint, PAINTSTRUCT,
+        },
     },
     UI::{
         TextServices::{
             ITfCandidateListUIElement, ITfCandidateListUIElement_Impl, ITfDocumentMgr,
-            ITfThreadMgr, ITfUIElement, ITfUIElementMgr, ITfUIElement_Impl, TF_CLUIE_COUNT,
+            ITfThreadMgr, ITfUIElement, ITfUIElement_Impl, ITfUIElementMgr, TF_CLUIE_COUNT,
             TF_CLUIE_CURRENTPAGE, TF_CLUIE_DOCUMENTMGR, TF_CLUIE_PAGEINDEX, TF_CLUIE_SELECTION,
             TF_CLUIE_STRING,
         },
         WindowsAndMessaging::{
-            GetWindowLongPtrW, LoadCursorW, RegisterClassExW, CS_IME, GWLP_USERDATA, IDC_ARROW,
-            SWP_NOMOVE, WINDOWPOS, WM_NCDESTROY, WM_PAINT, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
-            WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_POPUP,
+            CS_IME, GWLP_USERDATA, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, RegisterClassExW,
+            SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY, WM_PAINT, WM_WINDOWPOSCHANGING,
+            WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
 use windows_core::{
-    implement, w, ComObject, ComObjectInner, Interface, Result as WindowsResult, BOOL, BSTR, GUID,
-    HSTRING, PCWSTR,
+    BOOL, BSTR, ComObject, ComObjectInner, GUID, HSTRING, Interface, PCWSTR,
+    Result as WindowsResult, implement, w,
 };
 
 use crate::{
     text_service::ui_elements::UiError,
     ui::{
         gfx::{
-            clamp_point_to_monitor, create_render_target, create_swapchain,
-            create_swapchain_bitmap, d3d11_device, get_dpi_for_point, get_dpi_for_window,
-            setup_direct_composition,
+            create_render_target, create_swapchain, create_swapchain_bitmap, d3d11_device,
+            get_dpi_for_point, get_dpi_for_window, setup_direct_composition,
         },
         render::{self, FrameGeometry, Panel, TextMeasurer, TextStyle, UiTree},
         window::Window,
@@ -73,6 +79,7 @@ pub(crate) struct CandidateList {
 }
 
 struct CandidateListInner {
+    anchor: Cell<Option<RECT>>,
     model: RefCell<Model>,
     view: RefCell<View>,
 }
@@ -86,6 +93,9 @@ pub(crate) struct Model {
     pub(crate) font_family: HSTRING,
     pub(crate) font_size: f32,
     pub(crate) cand_per_row: u32,
+    pub(crate) selecting: bool,
+    pub(crate) image_dir: Option<String>,
+    pub(crate) panel_backdrop: String,
     pub(crate) use_cursor: bool,
     pub(crate) current_sel: usize,
     pub(crate) selkey_color: D2D1_COLOR_F,
@@ -100,6 +110,31 @@ pub(crate) enum FilterKeyResult {
     Handled,
     HandledCommit,
     NotHandled,
+}
+
+/// Position the visible panel in screen pixels. Shadow bleed may extend past the work area.
+fn place_window(anchor: RECT, panel_w: i32, panel_h: i32, work: RECT) -> (i32, i32) {
+    let below = work.bottom.saturating_sub(anchor.bottom);
+    let above = anchor.top.saturating_sub(work.top);
+    let y = if panel_h > below && above > below {
+        anchor.top.saturating_sub(panel_h)
+    } else {
+        anchor.bottom
+    };
+    // Pin oversized panels to the start, including on negative-coordinate monitors.
+    let max_x = work.right.saturating_sub(panel_w).max(work.left);
+    let max_y = work.bottom.saturating_sub(panel_h).max(work.top);
+    (
+        anchor.left.clamp(work.left, max_x),
+        y.clamp(work.top, max_y),
+    )
+}
+
+fn anchor_point(anchor: RECT) -> POINT {
+    POINT {
+        x: anchor.left,
+        y: anchor.top.midpoint(anchor.bottom),
+    }
 }
 
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -134,21 +169,39 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_WINDOWPOSCHANGING => {
             let pos = lparam.0 as *mut WINDOWPOS;
-            if let Some(pos) = unsafe { pos.as_mut() } {
+            if let Some(pos) = unsafe { pos.as_mut() }
+                && !pos.flags.contains(SWP_NOMOVE)
+                && let Some(anchor) = this.anchor.get()
+            {
+                let point = anchor_point(anchor);
+                let dpi = get_dpi_for_point(point);
                 let view = this.view.borrow();
-                let model = this.model.borrow();
-                let dpi = get_dpi_for_point(POINT { x: pos.x, y: pos.y });
-                if let Ok(Some(scene)) = view.build_scene(&model) {
-                    let (x, y) = scene.frame.window_origin(pos.x, pos.y, dpi);
+                if let Ok(Some(scene)) = view.build_scene(&this.model.borrow(), dpi) {
                     let (cx, cy) = scene.frame.window_size(dpi);
-                    if cx > 0.0 && cy > 0.0 {
+                    let panel = scene.frame.panel_size();
+                    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if cx > 0.0
+                        && cy > 0.0
+                        && unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() }
+                    {
+                        let (x, y) = place_window(
+                            anchor,
+                            (panel.width * (dpi / 96.0)).ceil() as i32,
+                            (panel.height * (dpi / 96.0)).ceil() as i32,
+                            info.rcWork,
+                        );
+                        (pos.x, pos.y) = scene.frame.window_origin(x, y, dpi);
                         pos.cx = cx as i32;
                         pos.cy = cy as i32;
-                        if !pos.flags.contains(SWP_NOMOVE) {
-                            (pos.x, pos.y) = clamp_point_to_monitor(x, y, pos.cx, pos.cy);
-                        }
+                        return LRESULT(0);
                     }
                 }
+                // SetWindowPos supplied zero sizes. Preserve the previous bounds on failure.
+                pos.flags |= SWP_NOMOVE | SWP_NOSIZE;
             }
             LRESULT(0)
         }
@@ -164,6 +217,7 @@ enum View {
         dwrite_factory: IDWriteFactory1,
         target: ID2D1DeviceContext,
         swapchain: IDXGISwapChain1,
+        images: panel_image::Images,
         window: Window,
     },
 }
@@ -211,6 +265,7 @@ impl View {
                     dwrite_factory,
                     target,
                     swapchain,
+                    images: panel_image::Images::default(),
                     window,
                 })
             }
@@ -224,14 +279,31 @@ impl View {
         }
     }
 
-    fn build_scene(&self, model: &Model) -> Result<Option<Scene>> {
-        let View::Rendered { dwrite_factory, .. } = self else {
+    fn build_scene(&self, model: &Model, dpi: f32) -> Result<Option<Scene>> {
+        let View::Rendered {
+            dwrite_factory,
+            target,
+            window,
+            images,
+            ..
+        } = self
+        else {
             return Ok(None);
         };
         if model.items.is_empty() {
             return Ok(None);
         }
 
+        if let Some(dir) = &model.image_dir {
+            match images.scene(model, dir, dwrite_factory, target, window.hwnd(), dpi) {
+                Ok(Some(scene)) => return Ok(Some(scene)),
+                Ok(None) => {}
+                Err(err) => error!("Failed to build panel image layout: {err:#}"),
+            }
+        }
+        images.disable_acrylic(window.hwnd());
+
+        // Original grid for disabled, unavailable, or multi-column images.
         let mut measurer = TextMeasurer::new(dwrite_factory);
         let family = model.font_family.to_string();
         let item_style = TextStyle::new(family.clone(), model.font_size, model.fg_color);
@@ -399,11 +471,10 @@ impl View {
         else {
             return Ok(());
         };
-        let Some(mut scene) = self.build_scene(model)? else {
+        let dpi = get_dpi_for_window(window.hwnd());
+        let Some(mut scene) = self.build_scene(model, dpi)? else {
             return Ok(());
         };
-
-        let dpi = get_dpi_for_window(window.hwnd());
         let (hw_width, hw_height) = scene.frame.window_size(dpi);
 
         unsafe {
@@ -421,6 +492,9 @@ impl View {
 
         unsafe {
             target.BeginDraw();
+            if model.image_dir.is_some() {
+                target.Clear(None);
+            }
             render::paint(
                 &scene.tree,
                 scene.root,
@@ -459,6 +533,7 @@ impl CandidateList {
     pub(crate) fn new(parent: HWND, thread_mgr: ITfThreadMgr) -> Result<ComObject<CandidateList>> {
         let ui_manager: ITfUIElementMgr = thread_mgr.cast()?;
         let inner = Rc::new(CandidateListInner {
+            anchor: Cell::new(None),
             model: RefCell::new(Model::default()),
             view: RefCell::new(View::Dummy),
         });
@@ -567,6 +642,13 @@ impl CandidateList {
                 res = FilterKeyResult::Handled;
             }
         }
+        // Highlight changes can switch between the picture and the original grid.
+        if matches!(res, FilterKeyResult::Handled)
+            && self.inner.model.borrow().image_dir.is_some()
+            && let Some(anchor) = self.inner.anchor.get()
+        {
+            self.set_position(anchor);
+        }
         self.update_ui_element();
         res
     }
@@ -577,10 +659,11 @@ impl CandidateList {
         let sel = self.current_sel();
         self.inner.model.borrow().items[sel].clone()
     }
-    pub(crate) fn set_position(&self, x: i32, y: i32) {
+    pub(crate) fn set_position(&self, anchor: RECT) {
+        self.inner.anchor.set(Some(anchor));
         let view = self.inner.view.borrow();
         if let Some(window) = view.window() {
-            window.set_position(x, y);
+            window.set_position(anchor.left, anchor.bottom);
         }
     }
     pub(crate) fn show(&self) {
@@ -672,5 +755,50 @@ impl ITfCandidateListUIElement_Impl for CandidateList_Impl {
 
     fn GetCurrentPage(&self) -> WindowsResult<u32> {
         Ok(0) // Assuming single page for simplicity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn place_below_including_exact_fit() {
+        assert_eq!(
+            place_window(rect(20, 30, 21, 40), 40, 60, rect(0, 0, 100, 100)),
+            (20, 40)
+        );
+    }
+
+    #[test]
+    fn place_above_when_bottom_is_too_close() {
+        assert_eq!(
+            place_window(rect(20, 75, 21, 85), 40, 60, rect(0, 0, 100, 100)),
+            (20, 15)
+        );
+    }
+
+    #[test]
+    fn use_larger_side_when_neither_fits() {
+        let work = rect(0, 10, 100, 110);
+        assert_eq!(place_window(rect(20, 65, 21, 75), 40, 60, work), (20, 10));
+        assert_eq!(place_window(rect(20, 45, 21, 55), 40, 60, work), (20, 50));
+    }
+
+    #[test]
+    fn clamp_right_edge_and_oversized_panels_on_secondary_monitor() {
+        let work = rect(-200, -100, -100, 0);
+        let anchor = rect(-115, -90, -110, -80);
+        assert_eq!(place_window(anchor, 40, 60, work), (-140, -80));
+        assert_eq!(place_window(anchor, 120, 130, work), (-200, -100));
     }
 }

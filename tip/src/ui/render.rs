@@ -17,7 +17,7 @@ use windows::Win32::Graphics::{
         CLSID_D2D1GaussianBlur,
         Common::{D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER},
         D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
-        D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
+        D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1BitmapBrush1, ID2D1DeviceContext,
         ID2D1SolidColorBrush,
     },
     DirectWrite::{
@@ -72,6 +72,7 @@ pub(crate) struct Panel {
     pub border_width: f32,
     pub corner_radius: f32,
     pub shadow: Option<Shadow>,
+    pub image: Option<ID2D1BitmapBrush1>,
 }
 
 impl Panel {
@@ -81,6 +82,7 @@ impl Panel {
             border,
             border_width: MESSAGE_BOX_BORDER,
             corner_radius: MESSAGE_BOX_RADIUS,
+            image: None,
             shadow: Some(Shadow {
                 color: D2D1_COLOR_F {
                     r: 0.0,
@@ -99,6 +101,7 @@ impl Panel {
             border: fill,
             border_width: 0.0,
             corner_radius: 0.0,
+            image: None,
             shadow: None,
         }
     }
@@ -409,14 +412,16 @@ fn paint_panel(
 
         let brush = brushes.get(dc, &panel.fill)?;
         if panel.corner_radius > 0.0 {
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: *rect,
-                    radiusX: panel.corner_radius,
-                    radiusY: panel.corner_radius,
-                },
-                &brush,
-            );
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: *rect,
+                radiusX: panel.corner_radius,
+                radiusY: panel.corner_radius,
+            };
+            dc.FillRoundedRectangle(&rounded, &brush);
+            if let Some(image) = &panel.image {
+                // Clip to the same corners and leave the border on top.
+                dc.FillRoundedRectangle(&rounded, image);
+            }
         } else {
             dc.FillRectangle(rect, &brush);
         }

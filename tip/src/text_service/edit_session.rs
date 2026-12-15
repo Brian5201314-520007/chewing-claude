@@ -3,7 +3,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
-use std::ops::Deref;
 use std::ptr;
 use std::rc::Rc;
 
@@ -258,19 +257,19 @@ impl ITfEditSession_Impl for SelectionRect_Impl {
                 &mut selection,
                 &mut selection_len,
             )?;
-            if let Some(sel_range) = &selection[0].range.deref() {
+            // Own the range before either fallible call so GetTextExt errors release it too.
+            let [TF_SELECTION { range, .. }] = selection;
+            if let Some(sel_range) = ManuallyDrop::into_inner(range) {
                 let view = self.context.GetActiveView()?;
                 let mut rc = RECT::default();
                 let mut clipped = BOOL::default();
-                view.GetTextExt(ec, sel_range, &mut rc, &mut clipped)?;
+                view.GetTextExt(ec, &sel_range, &mut rc, &mut clipped)?;
                 // Position is in application coordinate space. If we ever want to use a separate rendering
                 // process again, we need to translate this to global coordinate with
                 // LogicalToPhysicalPointForPerMonitorDPI.
                 self.rect.set(rc);
             }
         }
-        let [TF_SELECTION { range, .. }] = selection;
-        ManuallyDrop::into_inner(range);
         Ok(())
     }
 }
