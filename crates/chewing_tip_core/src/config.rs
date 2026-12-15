@@ -83,6 +83,8 @@ pub struct ChewingTsfConfig {
     pub keep_invalid_zhuyin: bool,
     pub beep_on_error: bool,
     pub cursor_cand_list: bool,
+    #[serde(default = "default_always_show_candidates")]
+    pub always_show_candidates: bool,
     pub sort_candidates_by_frequency: bool,
     pub show_cand_with_space_key: bool,
     pub cycle_first_n_selects: i32,
@@ -115,6 +117,10 @@ pub struct ChewingTsfConfig {
     pub modified_timestamp: u64,
 }
 
+fn default_always_show_candidates() -> bool {
+    true
+}
+
 impl Default for ChewingTsfConfig {
     fn default() -> Self {
         Self {
@@ -138,6 +144,7 @@ impl Default for ChewingTsfConfig {
             easy_symbols_with_shift: true,
             easy_symbols_with_shift_ctrl: false,
             cursor_cand_list: true,
+            always_show_candidates: default_always_show_candidates(),
             sort_candidates_by_frequency: false,
             show_cand_with_space_key: false,
             cycle_first_n_selects: 0,
@@ -335,6 +342,9 @@ impl Config {
             if let Ok(value) = reg_get_bool(&key, "CursorCandList") {
                 cfg.cursor_cand_list = value;
             }
+            if let Ok(value) = reg_get_bool(&key, "AlwaysShowCandidates") {
+                cfg.always_show_candidates = value;
+            }
             if let Ok(value) = reg_get_bool(&key, "SortCandidatesByFrequency") {
                 cfg.sort_candidates_by_frequency = value;
             }
@@ -495,6 +505,11 @@ impl Config {
         let _ = reg_set_i32(&key, "ConvEngine", chewing_tsf.conv_engine);
         let _ = reg_set_i32(&key, "SelAreaLen", chewing_tsf.cand_per_page);
         let _ = reg_set_bool(&key, "CursorCandList", chewing_tsf.cursor_cand_list);
+        let _ = reg_set_bool(
+            &key,
+            "AlwaysShowCandidates",
+            chewing_tsf.always_show_candidates,
+        );
         let _ = reg_set_bool(
             &key,
             "SortCandidatesByFrequency",
@@ -765,7 +780,25 @@ impl_context_error!(pub ConfigError);
 
 #[cfg(test)]
 mod test {
-    use crate::config::KeybindValue;
+    use crate::config::{ChewingTsfConfig, KeybindValue};
+
+    #[test]
+    fn always_show_candidates_defaults_on_and_preserves_false() {
+        let mut cfg = ChewingTsfConfig::default();
+        assert!(cfg.always_show_candidates);
+        cfg.always_show_candidates = false;
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ChewingTsfConfig>(value.clone()).unwrap(),
+            cfg
+        );
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("always_show_candidates");
+        let legacy: ChewingTsfConfig = serde_json::from_value(value).unwrap();
+        assert!(legacy.always_show_candidates);
+    }
 
     #[test]
     fn parse_keybind_action() {

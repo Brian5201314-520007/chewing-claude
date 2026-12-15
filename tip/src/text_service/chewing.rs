@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use chewing::editor::zhuyin_layout::{self, KeyboardLayoutCompat, SyllableEditor};
 use chewing::editor::{
-    CharacterForm, ConversionEngineKind, Editor, EditorKeyBehavior, LanguageMode,
+    CharacterForm, ConversionEngineKind, Editor, EditorError, EditorKeyBehavior, LanguageMode,
     UserPhraseAddDirection,
 };
 use chewing::input::keycode::Keycode;
@@ -30,7 +30,9 @@ use scoped_error::{ErrorExt, expect_error};
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, POINT, RECT};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, VK_DOWN, VK_NUMPAD1, VK_NUMPAD9, VK_PRIOR,
+};
 use windows::Win32::UI::TextServices::{
     GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
     GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_LBI_INPUTMODE, ITfCompartmentMgr, ITfCompositionSink,
@@ -86,6 +88,83 @@ const SEL_KEYS: [&str; 6] = [
     "aoeuhtn789",
     "1234qweras",
 ];
+
+struct CandidatePage {
+    items: Vec<String>,
+    total_page: u32,
+    current_page: u32,
+}
+
+impl CandidatePage {
+    fn read(editor: &Editor) -> Result<Self, EditorError> {
+        let total_page = editor.total_page()? as u32;
+        let current_page = editor.current_page_no()? as u32 + 1;
+        let mut items = editor.paginated_candidates()?;
+        items.truncate(editor.editor_options().candidates_per_page);
+        Ok(Self {
+            items,
+            total_page,
+            current_page,
+        })
+    }
+
+    fn preview(editor: &mut Editor) -> Result<Self, EditorError> {
+        // Always restore the cursor before propagating either error.
+        let page = editor.start_selecting().and_then(|()| Self::read(editor));
+        let cancelled = editor.cancel_selecting();
+        let page = page?;
+        cancelled?;
+        Ok(page)
+    }
+}
+
+fn preview_keymap(vk: u16, keymap: KeymapOp) -> KeymapOp {
+    // A simulated layout can translate the shared scan code of Down into KP2.
+    if (VK_PRIOR.0..=VK_DOWN.0).contains(&vk) {
+        KeymapOp::None
+    } else {
+        keymap
+    }
+}
+
+fn preview_index(editor: &Editor, vk: u16, evt: KeyboardEvent) -> Option<usize> {
+    // Navigation keys share scan codes with the keypad. Use the original virtual
+    // key so neither those keys nor remapped top-row digits select a candidate.
+    if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&vk)
+        && evt.is_state_on(KeyState::NumLock)
+        && !editor.is_selecting()
+        && !editor.is_empty()
+        && !editor.entering_syllable()
+    {
+        Some(usize::from(vk - VK_NUMPAD1.0))
+    } else {
+        None
+    }
+}
+
+fn select_preview_candidate(editor: &mut Editor, index: usize) -> bool {
+    let result: Result<bool, scoped_error::Error> =
+        expect_error("Failed to select preview candidate", || {
+            editor.start_selecting()?;
+            // paginated_candidates includes all subsequent pages.
+            if index >= editor.editor_options().candidates_per_page
+                || index >= editor.paginated_candidates()?.len()
+            {
+                return Ok(false);
+            }
+            editor.select(index)?;
+            Ok(true)
+        });
+    match result {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(error) => error!("{}", error.report()),
+    }
+    if let Err(error) = editor.cancel_selecting() {
+        error!("Failed to cancel candidate selection: {error}");
+    }
+    false
+}
 
 #[derive(Debug)]
 enum ShiftKeyState {
@@ -521,7 +600,15 @@ impl ChewingTextService {
         if !self.on_test_keydown(context, ev)? {
             return Ok(false);
         }
-        let mut evt = ev.to_keyboard_event(self.keymap);
+        let keymap = if self.cfg.chewing_tsf.always_show_candidates
+            && !self.chewing_editor.is_selecting()
+            && !self.chewing_editor.is_empty()
+        {
+            preview_keymap(ev.vk, self.keymap)
+        } else {
+            self.keymap
+        };
+        let mut evt = ev.to_keyboard_event(keymap);
         debug!(evt:?; "on_keydown");
 
         // Handle keybindings
@@ -563,6 +650,12 @@ impl ChewingTextService {
 
         if text_action.is_some() {
             // do nothing, handled later
+        } else if self.cfg.chewing_tsf.always_show_candidates
+            && let Some(index) = preview_index(&self.chewing_editor, ev.vk, evt)
+        {
+            if !select_preview_candidate(&mut self.chewing_editor, index) {
+                return Ok(true);
+            }
         } else if evt.ksym.is_unicode() {
             let mut momentary_english_mode = false;
             let mut upper_case = false;
@@ -625,6 +718,8 @@ impl ChewingTextService {
         } else {
             let mut key_handled = false;
             if self.cfg.chewing_tsf.cursor_cand_list
+                && (!self.cfg.chewing_tsf.always_show_candidates
+                    || self.chewing_editor.is_selecting())
                 && let Some(candidate_list) = &self.candidate_list
             {
                 match candidate_list.filter_key_event(evt.ksym) {
@@ -697,6 +792,7 @@ impl ChewingTextService {
             }
         }
 
+        // start_selecting() in the preview overwrites the last key behavior.
         let last_behavior = self.chewing_editor.last_key_behavior();
 
         // Handle UI display before early return
@@ -1194,10 +1290,36 @@ impl ChewingTextService {
 
     fn update_candidates(&mut self, context: &ITfContext) -> Result<(), scoped_error::Error> {
         expect_error("Failed to refresh candidate window", || {
-            if !self.chewing_editor.is_selecting() {
-                self.hide_candidates();
-                return Ok(());
-            }
+            let editor = &mut self.chewing_editor;
+            let selecting = editor.is_selecting();
+            let preview = if selecting {
+                None
+            } else {
+                if !self.cfg.chewing_tsf.always_show_candidates || editor.is_empty() {
+                    self.hide_candidates();
+                    return Ok(());
+                }
+                if editor.entering_syllable() {
+                    return Ok(());
+                }
+                if editor.editor_options().candidates_per_page == 0 {
+                    self.hide_candidates();
+                    return Ok(());
+                }
+                let page = match CandidatePage::preview(editor) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        error!("Failed to preview candidates: {error}");
+                        self.hide_candidates();
+                        return Ok(());
+                    }
+                };
+                if page.items.is_empty() {
+                    self.hide_candidates();
+                    return Ok(());
+                }
+                Some(page)
+            };
             if self.candidate_list.is_none() {
                 let view = unsafe { context.GetActiveView()? };
                 // UILess console may not have valid HWND
@@ -1211,22 +1333,23 @@ impl ChewingTextService {
                 let cfg = &self.cfg.chewing_tsf;
                 let sel_keys = SEL_KEYS[cfg.sel_key_type as usize];
                 let n = editor.editor_options().candidates_per_page;
-                let total_page = editor.total_page()? as u32;
-                let current_page = editor.current_page_no()? as u32 + 1;
-                let mut items = editor.paginated_candidates()?;
-                if total_page == 0 {
-                    // TODO: handle this properly in chewing-rs
-                    self.chewing_editor.cancel_selecting()?;
+                let page = match preview {
+                    Some(page) => page,
+                    None => CandidatePage::read(editor)?,
+                };
+                if page.total_page == 0 {
+                    if selecting {
+                        self.chewing_editor.cancel_selecting()?;
+                    }
                     self.hide_candidates();
                     return Ok(());
                 }
-                items.truncate(n);
                 candidate_list.set_model(Model {
-                    items,
+                    items: page.items,
                     selkeys: sel_keys.chars().take(n).map(|k| k as u16).collect(),
                     cand_per_row: cfg.cand_per_row as u32,
-                    total_page,
-                    current_page,
+                    total_page: page.total_page,
+                    current_page: page.current_page,
                     font_family: HSTRING::from(&cfg.font_family),
                     font_size: cfg.font_size as f32,
                     fg_color: color_s(&cfg.font_fg_color),
@@ -1235,7 +1358,7 @@ impl ChewingTextService {
                     highlight_bg_color: color_s(&cfg.font_highlight_bg_color),
                     border_color: color_s(&cfg.cand_list_border_color),
                     selkey_color: color_s(&cfg.font_number_fg_color),
-                    use_cursor: cfg.cursor_cand_list,
+                    use_cursor: selecting && cfg.cursor_cand_list,
                     current_sel: 0,
                 });
 
@@ -1451,7 +1574,14 @@ impl ChewingTextService {
     }
 
     fn apply_config_if_changed(&mut self) -> Result<()> {
+        let preview_enabled = self.cfg.chewing_tsf.always_show_candidates;
         if self.cfg.reload_if_needed()? {
+            if preview_enabled
+                && !self.cfg.chewing_tsf.always_show_candidates
+                && !self.chewing_editor.is_selecting()
+            {
+                self.hide_candidates();
+            }
             self.apply_runtime_config()?;
         }
         Ok(())
@@ -1652,5 +1782,157 @@ fn keymap_from_kbtype(kbtype: KeyboardLayoutCompat) -> KeymapOp {
         KeyboardLayoutCompat::Workman => KeymapOp::Ksym(&INVERTED_WORKMAN_MAP),
         KeyboardLayoutCompat::Colemak => KeymapOp::Ksym(&INVERTED_COLEMAK_MAP),
         _ => KeymapOp::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chewing::editor::EditorBuilder;
+    use chewing::input::keymap::{QWERTY_MAP, map_ascii};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_LEFT, VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD2, VK_RIGHT,
+    };
+
+    fn composing() -> Editor {
+        let mut editor = EditorBuilder::new().build();
+        let ce: Syllable = "ㄘㄜˋ".parse().unwrap();
+        for word in ["測", "冊", "側"] {
+            editor.learn_phrase(&[ce], word).unwrap();
+        }
+        editor.learn_phrase(&[ce, ce], "測測").unwrap();
+        editor.set_editor_options(|opt| opt.candidates_per_page = 2);
+        for key in b"hk4" {
+            editor.process_keyevent(map_ascii(&QWERTY_MAP, *key));
+        }
+        assert_eq!(editor.len(), 1);
+        editor
+    }
+
+    fn press(editor: &mut Editor, sym: Keysym) {
+        editor.process_keyevent(KeyboardEvent::builder().ksym(sym).build());
+    }
+
+    #[test]
+    fn preview_matches_down_without_moving_the_cursor() {
+        for rearward in [false, true] {
+            let mut editor = composing();
+            editor.set_editor_options(|opt| opt.phrase_choice_rearward = rearward);
+            for key in b"hk4" {
+                editor.process_keyevent(map_ascii(&QWERTY_MAP, *key));
+            }
+            for (key, cursor) in [
+                (keysym::SYM_END, 2),
+                (keysym::SYM_LEFT, 1),
+                (keysym::SYM_RIGHT, 2),
+            ] {
+                press(&mut editor, key);
+                assert_eq!(editor.cursor(), cursor);
+                let before = (editor.symbols().to_vec(), editor.cursor(), editor.display());
+                let page = CandidatePage::preview(&mut editor).unwrap();
+                assert!(!editor.is_selecting());
+                assert_eq!(
+                    (editor.symbols().to_vec(), editor.cursor(), editor.display()),
+                    before
+                );
+                press(&mut editor, keysym::SYM_DOWN);
+                assert_eq!(page.total_page as usize, editor.total_page().unwrap());
+                let mut expected = editor.paginated_candidates().unwrap();
+                expected.truncate(2);
+                assert_eq!(page.items, expected);
+                editor.cancel_selecting().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn preview_selection_stays_on_page_and_does_not_commit() {
+        let mut editor = composing();
+        let page = CandidatePage::preview(&mut editor).unwrap();
+        assert_eq!(page.total_page, 2);
+        let before = (editor.cursor(), editor.display());
+        assert!(!select_preview_candidate(&mut editor, 2));
+        assert!(!editor.is_selecting());
+        assert_eq!((editor.cursor(), editor.display()), before);
+        editor.set_editor_options(|opt| opt.candidates_per_page = 9);
+        assert!(!select_preview_candidate(&mut editor, 3));
+        assert!(!editor.is_selecting());
+        assert_eq!((editor.cursor(), editor.display()), before);
+        assert!(select_preview_candidate(&mut editor, 1));
+        assert!(!editor.is_selecting());
+        assert_eq!(editor.display(), page.items[1]);
+        assert!(editor.display_commit().is_empty());
+        press(&mut editor, keysym::SYM_RETURN);
+        assert_eq!(editor.display_commit(), page.items[1]);
+        assert!(editor.is_empty());
+    }
+
+    #[test]
+    fn keypad_shortcut_only_applies_to_completed_input() {
+        let mut editor = EditorBuilder::new().build();
+        let kp2 = KeyboardEvent::builder()
+            .code(keycode::KEY_KP2)
+            .ksym(keysym::SYM_KP2)
+            .num_lock_if(true)
+            .build();
+        assert!(CandidatePage::preview(&mut editor).is_err());
+        assert!(!editor.is_selecting());
+        assert_eq!(preview_index(&editor, VK_NUMPAD2.0, kp2), None);
+        let mut editor = composing();
+        assert_eq!(preview_index(&editor, VK_NUMPAD2.0, kp2), Some(1));
+        assert_eq!(
+            preview_index(&editor, VK_NUMPAD2.0, KeyboardEvent::default()),
+            None
+        );
+        for vk in [VK_NUMPAD0.0, VK_DOWN.0, b'2' as u16] {
+            assert_eq!(preview_index(&editor, vk, kp2), None);
+        }
+        editor.process_keyevent(map_ascii(&QWERTY_MAP, b'h'));
+        assert!(editor.entering_syllable());
+        assert_eq!(preview_index(&editor, VK_NUMPAD2.0, kp2), None);
+    }
+
+    #[test]
+    fn simulated_layout_keeps_navigation_separate_from_keypad() {
+        let mut editor = composing();
+        let mut key_state = [0; 256];
+        key_state[VK_NUMLOCK.0 as usize] = 1;
+        let keymap = KeymapOp::Code(&INVERTED_DVORAK_MAP);
+        for (vk, scan_code, sym) in [
+            (VK_LEFT.0, 0x4b, keysym::SYM_LEFT),
+            (VK_RIGHT.0, 0x4d, keysym::SYM_RIGHT),
+            (VK_DOWN.0, 0x50, keysym::SYM_DOWN),
+        ] {
+            let ev = SystemKeyboardEvent {
+                vk,
+                scan_code,
+                ascii_code: 0,
+                key_state,
+            };
+            let evt = ev.to_keyboard_event(preview_keymap(vk, keymap));
+            assert_eq!(evt.ksym, sym);
+            assert_eq!(preview_index(&editor, vk, evt), None);
+            editor.process_keyevent(evt);
+        }
+        assert!(editor.is_selecting());
+        assert_eq!(editor.len(), 1);
+    }
+
+    #[test]
+    fn libchewing_handles_keypad_on_the_selected_page() {
+        let mut editor = composing();
+        press(&mut editor, keysym::SYM_DOWN);
+        press(&mut editor, keysym::SYM_PAGEDOWN);
+        let page = CandidatePage::read(&editor).unwrap();
+        assert_eq!(page.current_page, 2);
+        let kp1 = KeyboardEvent::builder()
+            .code(keycode::KEY_KP1)
+            .ksym(keysym::SYM_KP1)
+            .num_lock_if(true)
+            .build();
+        assert_eq!(preview_index(&editor, VK_NUMPAD1.0, kp1), None);
+        editor.process_keyevent(kp1);
+        assert_eq!(editor.display(), page.items[0]);
+        assert!(!editor.is_selecting());
     }
 }
