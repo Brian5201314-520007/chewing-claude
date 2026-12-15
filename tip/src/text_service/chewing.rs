@@ -57,6 +57,7 @@ use super::GUID_INPUT_DISPLAY_ATTRIBUTE_2;
 use super::display_attribute::register_display_attribute;
 use super::edit_session::InsertText;
 use super::edit_session::{EndComposition, SelectionRect, SetCompositionString};
+use super::expansion::{Action, Expansion, page_keys};
 use super::key_event::SystemKeyboardEvent;
 use super::lang_bar::LangBarButton;
 use super::menu::Menu;
@@ -116,6 +117,32 @@ impl CandidatePage {
         cancelled?;
         Ok(page)
     }
+}
+
+fn expansion_enabled(cfg: &ChewingTsfConfig, selecting: bool) -> bool {
+    cfg.expand_candidates && selecting && cfg.cursor_cand_list && cfg.cand_per_row == 1
+}
+
+fn align_page(editor: &mut Editor, page: usize) -> Result<()> {
+    for key in page_keys(editor.current_page_no()?, page) {
+        editor.process_keyevent(KeyboardEvent::builder().ksym(key).build());
+    }
+    if editor.current_page_no()? != page {
+        bail!("Failed to reach candidate page {page}");
+    }
+    Ok(())
+}
+
+fn expanded_index(vk: u16, key: Keysym, keys: &str) -> Option<usize> {
+    if (VK_NUMPAD1.0..=VK_NUMPAD9.0).contains(&vk) {
+        return Some(usize::from(vk - VK_NUMPAD1.0));
+    }
+    if key.is_unicode() {
+        return keys
+            .chars()
+            .position(|c| c == key.to_unicode().to_ascii_lowercase());
+    }
+    None
 }
 
 fn preview_keymap(vk: u16, keymap: KeymapOp) -> KeymapOp {
@@ -256,6 +283,7 @@ pub(super) struct ChewingTextService {
     chewing_editor: Editor,
     notification: Option<ComObject<Notification>>,
     candidate_list: Option<ComObject<CandidateList>>,
+    expansion: Option<Expansion>,
     composition: Rc<RefCell<Option<ITfComposition>>>,
     pending_edit: Weak<RefCell<Option<CompositionString>>>,
 }
@@ -377,6 +405,7 @@ impl ChewingTextService {
             ime_mode_button,
             notification: Default::default(),
             candidate_list: Default::default(),
+            expansion: None,
             composition: Default::default(),
             pending_edit: Weak::new(),
             pending_lang_mode_change: Cell::new(false),
@@ -592,6 +621,58 @@ impl ChewingTextService {
         Ok(true)
     }
 
+    fn handle_expansion(
+        &mut self,
+        ev: SystemKeyboardEvent,
+        key: Keysym,
+    ) -> Result<Action, scoped_error::Error> {
+        expect_error("Failed to navigate expanded candidates", || {
+            let Some(list) = &self.candidate_list else {
+                return Ok(Action::Pass);
+            };
+            // TSF can switch to or from UILess while the same selection is active.
+            if !list.has_window() {
+                if let Some(mut state) = self.expansion.take()
+                    && state.snapshot().is_some()
+                {
+                    align_page(&mut self.chewing_editor, state.page)?;
+                    state.collapse(true);
+                    list.show_page(&state)?;
+                }
+                return Ok(Action::Pass);
+            }
+            let state = match &mut self.expansion {
+                Some(state) => state,
+                None => {
+                    let editor = &self.chewing_editor;
+                    let mut state = Expansion::default();
+                    state.observe(
+                        editor.all_candidates()?,
+                        editor.editor_options().candidates_per_page,
+                        editor.current_page_no()?,
+                    );
+                    self.expansion.insert(state)
+                }
+            };
+            let keys = SEL_KEYS[self.cfg.chewing_tsf.sel_key_type as usize];
+            let selection = expanded_index(ev.vk, key, keys);
+            let action = state.key(key, ev.repeat, list.current_sel(), selection);
+            match action {
+                Action::Select(row) => {
+                    align_page(&mut self.chewing_editor, state.page)?;
+                    self.chewing_editor.select(row)?;
+                }
+                Action::Collapse { .. } => {
+                    align_page(&mut self.chewing_editor, state.page)?;
+                    list.show_page(state)?;
+                }
+                Action::Redraw => list.show_page(state)?,
+                Action::Pass | Action::Eat => {}
+            }
+            Ok(action)
+        })
+    }
+
     pub(super) fn on_keydown(
         &mut self,
         context: &ITfContext,
@@ -600,9 +681,16 @@ impl ChewingTextService {
         if !self.on_test_keydown(context, ev)? {
             return Ok(false);
         }
-        let keymap = if self.cfg.chewing_tsf.always_show_candidates
-            && !self.chewing_editor.is_selecting()
-            && !self.chewing_editor.is_empty()
+        let expanding =
+            expansion_enabled(&self.cfg.chewing_tsf, self.chewing_editor.is_selecting());
+        let keymap = if (expanding
+            && self
+                .candidate_list
+                .as_ref()
+                .is_some_and(|list| list.has_window()))
+            || (self.cfg.chewing_tsf.always_show_candidates
+                && !self.chewing_editor.is_selecting()
+                && !self.chewing_editor.is_empty())
         {
             preview_keymap(ev.vk, self.keymap)
         } else {
@@ -610,6 +698,23 @@ impl ChewingTextService {
         };
         let mut evt = ev.to_keyboard_event(keymap);
         debug!(evt:?; "on_keydown");
+
+        if expanding {
+            match self.handle_expansion(ev, evt.ksym) {
+                Ok(Action::Pass | Action::Collapse { forward: true }) => {}
+                Ok(Action::Select(_)) => return self.finish_keydown(context, None),
+                Ok(_) => return Ok(true),
+                Err(error) => {
+                    error!("{}", error.report());
+                    self.expansion = None;
+                    if let Err(error) = self.update_candidates(context) {
+                        error!("{}", error.report());
+                        self.hide_candidates();
+                    }
+                    return Ok(true);
+                }
+            }
+        }
 
         // Handle keybindings
         // FIXME: refactor this
@@ -792,6 +897,14 @@ impl ChewingTextService {
             }
         }
 
+        self.finish_keydown(context, text_action)
+    }
+
+    fn finish_keydown(
+        &mut self,
+        context: &ITfContext,
+        text_action: Option<String>,
+    ) -> Result<bool> {
         // start_selecting() in the preview overwrites the last key behavior.
         let last_behavior = self.chewing_editor.last_key_behavior();
 
@@ -1296,6 +1409,9 @@ impl ChewingTextService {
         expect_error("Failed to refresh candidate window", || {
             let editor = &mut self.chewing_editor;
             let selecting = editor.is_selecting();
+            if !selecting {
+                self.expansion = None;
+            }
             let preview = if selecting {
                 None
             } else {
@@ -1348,7 +1464,22 @@ impl ChewingTextService {
                     self.hide_candidates();
                     return Ok(());
                 }
+                if expansion_enabled(cfg, selecting) && candidate_list.has_window() {
+                    match editor.all_candidates() {
+                        Ok(items) => self
+                            .expansion
+                            .get_or_insert_with(Expansion::default)
+                            .observe(items, n, page.current_page as usize - 1),
+                        Err(error) => {
+                            error!("Failed to read expanded candidates: {error}");
+                            self.expansion = None;
+                        }
+                    }
+                } else {
+                    self.expansion = None;
+                }
                 candidate_list.set_model(Model {
+                    columns: None,
                     items: page.items,
                     selkeys: sel_keys.chars().take(n).map(|k| k as u16).collect(),
                     cand_per_row: cfg.cand_per_row as u32,
@@ -1376,6 +1507,8 @@ impl ChewingTextService {
                     candidate_list.set_position(rect);
                     // HACK set position again to use correct DPI setting
                     candidate_list.set_position(rect);
+                } else {
+                    candidate_list.reposition();
                 }
                 candidate_list.show();
             }
@@ -1385,6 +1518,7 @@ impl ChewingTextService {
     }
 
     fn hide_candidates(&mut self) {
+        self.expansion = None;
         if let Some(candidate_list) = self.candidate_list.take() {
             candidate_list.hide();
             candidate_list.end_ui_element();
@@ -1635,6 +1769,7 @@ impl ChewingTextService {
             self.keymap = sim.into();
         }
         self.chewing_editor = Self::build_editor_from_cfg(cfg)?;
+        self.expansion = None;
         let _ = self.update_lang_buttons();
         let keybindings = cfg
             .keybind
@@ -1914,6 +2049,7 @@ mod tests {
         ] {
             let ev = SystemKeyboardEvent {
                 vk,
+                repeat: false,
                 scan_code,
                 ascii_code: 0,
                 key_state,
@@ -1925,6 +2061,59 @@ mod tests {
         }
         assert!(editor.is_selecting());
         assert_eq!(editor.len(), 1);
+    }
+
+    #[test]
+    fn expansion_requires_vertical_cursor_selection_and_is_independent_of_pictures() {
+        let mut cfg = ChewingTsfConfig {
+            cursor_cand_list: true,
+            cand_per_row: 1,
+            show_panel_image: false,
+            ..Default::default()
+        };
+        assert!(expansion_enabled(&cfg, true));
+        assert!(!expansion_enabled(&cfg, false));
+        cfg.show_panel_image = true;
+        cfg.expand_candidates = false;
+        assert!(!expansion_enabled(&cfg, true));
+        cfg.expand_candidates = true;
+        cfg.cursor_cand_list = false;
+        assert!(!expansion_enabled(&cfg, true));
+        cfg.cursor_cand_list = true;
+        cfg.cand_per_row = 2;
+        assert!(!expansion_enabled(&cfg, true));
+    }
+
+    #[test]
+    fn expansion_uses_the_configured_keys_and_physical_keypad() {
+        let keys = SEL_KEYS[1];
+        assert_eq!(
+            expanded_index(b'D' as u16, Keysym::from('d'), keys),
+            Some(2)
+        );
+        assert_eq!(expanded_index(b'3' as u16, keysym::SYM_3, keys), None);
+        assert_eq!(expanded_index(VK_NUMPAD2.0, keysym::SYM_KP2, keys), Some(1));
+        assert_eq!(expanded_index(VK_NUMPAD0.0, keysym::SYM_KP0, keys), None);
+        assert!(!SystemKeyboardEvent::new(VK_DOWN.0, 1).repeat);
+        assert!(SystemKeyboardEvent::new(VK_RIGHT.0, 1 << 30).repeat);
+    }
+
+    #[test]
+    fn aligned_selection_matches_the_highlight_in_the_editor() {
+        let mut editor = composing();
+        let ce = "ㄘㄜˋ".parse().unwrap();
+        for word in ["策", "廁", "惻", "澈", "撤"] {
+            editor.learn_phrase(&[ce], word).unwrap();
+        }
+        editor.start_selecting().unwrap();
+        let items = editor.all_candidates().unwrap();
+        assert!(items.len() >= 8);
+        align_page(&mut editor, 3).unwrap();
+        assert_eq!(editor.paginated_candidates().unwrap()[0], items[6]);
+        align_page(&mut editor, 1).unwrap();
+        editor.select(1).unwrap();
+        assert_eq!(editor.display(), items[3]);
+        assert!(!editor.is_selecting());
     }
 
     #[test]

@@ -59,7 +59,10 @@ use windows_core::{
 };
 
 use crate::{
-    text_service::ui_elements::UiError,
+    text_service::{
+        expansion::{Columns, Expansion},
+        ui_elements::UiError,
+    },
     ui::{
         gfx::{
             create_render_target, create_swapchain, create_swapchain_bitmap, d3d11_device,
@@ -80,6 +83,7 @@ pub(crate) struct CandidateList {
 
 struct CandidateListInner {
     anchor: Cell<Option<RECT>>,
+    render_failed: Cell<bool>,
     model: RefCell<Model>,
     view: RefCell<View>,
 }
@@ -87,6 +91,7 @@ struct CandidateListInner {
 #[derive(Default)]
 pub(crate) struct Model {
     pub(crate) items: Vec<String>,
+    pub(in crate::text_service) columns: Option<Columns>,
     pub(crate) selkeys: Vec<u16>,
     pub(crate) total_page: u32,
     pub(crate) current_page: u32,
@@ -163,7 +168,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             let model = this.model.borrow();
             let mut ps = PAINTSTRUCT::default();
             unsafe { BeginPaint(hwnd, &mut ps) };
-            let _ = view.on_paint(&model);
+            if let Err(err) = view.on_paint(&model) {
+                this.render_failed.set(true);
+                error!("Failed to paint candidate list: {err:#}");
+            }
             let _ = unsafe { EndPaint(hwnd, &ps) };
             LRESULT(0)
         }
@@ -176,7 +184,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 let point = anchor_point(anchor);
                 let dpi = get_dpi_for_point(point);
                 let view = this.view.borrow();
-                if let Ok(Some(scene)) = view.build_scene(&this.model.borrow(), dpi) {
+                let scene = view.build_scene(&this.model.borrow(), dpi);
+                if let Err(err) = &scene {
+                    this.render_failed.set(true);
+                    error!("Failed to size candidate list: {err:#}");
+                }
+                if let Ok(Some(scene)) = scene {
                     let (cx, cy) = scene.frame.window_size(dpi);
                     let panel = scene.frame.panel_size();
                     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
@@ -294,8 +307,11 @@ impl View {
             return Ok(None);
         }
 
-        if let Some(dir) = &model.image_dir {
-            match images.scene(model, dir, dwrite_factory, target, window.hwnd(), dpi) {
+        if model.columns.is_some() {
+            return images.scene(model, dwrite_factory, target, window.hwnd(), dpi);
+        }
+        if model.image_dir.is_some() {
+            match images.scene(model, dwrite_factory, target, window.hwnd(), dpi) {
                 Ok(Some(scene)) => return Ok(Some(scene)),
                 Ok(None) => {}
                 Err(err) => error!("Failed to build panel image layout: {err:#}"),
@@ -492,7 +508,7 @@ impl View {
 
         unsafe {
             target.BeginDraw();
-            if model.image_dir.is_some() {
+            if model.image_dir.is_some() || model.columns.is_some() {
                 target.Clear(None);
             }
             render::paint(
@@ -534,6 +550,7 @@ impl CandidateList {
         let ui_manager: ITfUIElementMgr = thread_mgr.cast()?;
         let inner = Rc::new(CandidateListInner {
             anchor: Cell::new(None),
+            render_failed: Cell::new(false),
             model: RefCell::new(Model::default()),
             view: RefCell::new(View::Dummy),
         });
@@ -582,6 +599,30 @@ impl CandidateList {
     pub(crate) fn set_model(&self, model: Model) {
         *self.inner.model.borrow_mut() = model;
         self.update_ui_element();
+    }
+    pub(in crate::text_service) fn has_window(&self) -> bool {
+        self.inner.view.borrow().window().is_some()
+    }
+    pub(in crate::text_service) fn show_page(&self, state: &Expansion) -> Result<()> {
+        {
+            let mut model = self.inner.model.borrow_mut();
+            let page = state.page as u32 + 1;
+            if page != model.current_page {
+                model.items = state.current_items().to_vec();
+                model.current_page = page;
+            }
+            model.current_sel = state.row;
+            model.columns = state.snapshot();
+        }
+        self.inner.render_failed.set(false);
+        self.update_ui_element();
+        self.reposition();
+        self.show();
+        anyhow::ensure!(
+            !self.inner.render_failed.get(),
+            "Candidate rendering failed"
+        );
+        Ok(())
     }
     pub(crate) fn filter_key_event(&self, ksym: Keysym) -> FilterKeyResult {
         let mut res = FilterKeyResult::NotHandled;
@@ -643,11 +684,9 @@ impl CandidateList {
             }
         }
         // Highlight changes can switch between the picture and the original grid.
-        if matches!(res, FilterKeyResult::Handled)
-            && self.inner.model.borrow().image_dir.is_some()
-            && let Some(anchor) = self.inner.anchor.get()
+        if matches!(res, FilterKeyResult::Handled) && self.inner.model.borrow().image_dir.is_some()
         {
-            self.set_position(anchor);
+            self.reposition();
         }
         self.update_ui_element();
         res
@@ -658,6 +697,11 @@ impl CandidateList {
     pub(crate) fn current_phrase(&self) -> String {
         let sel = self.current_sel();
         self.inner.model.borrow().items[sel].clone()
+    }
+    pub(crate) fn reposition(&self) {
+        if let Some(anchor) = self.inner.anchor.get() {
+            self.set_position(anchor);
+        }
     }
     pub(crate) fn set_position(&self, anchor: RECT) {
         self.inner.anchor.set(Some(anchor));

@@ -85,6 +85,8 @@ pub struct ChewingTsfConfig {
     pub cursor_cand_list: bool,
     #[serde(default = "default_always_show_candidates")]
     pub always_show_candidates: bool,
+    #[serde(default = "default_expand_candidates")]
+    pub expand_candidates: bool,
     #[serde(default = "default_show_panel_image")]
     pub show_panel_image: bool,
     #[serde(default)]
@@ -127,6 +129,10 @@ fn default_always_show_candidates() -> bool {
     true
 }
 
+fn default_expand_candidates() -> bool {
+    true
+}
+
 fn default_show_panel_image() -> bool {
     true
 }
@@ -159,6 +165,7 @@ impl Default for ChewingTsfConfig {
             easy_symbols_with_shift_ctrl: false,
             cursor_cand_list: true,
             always_show_candidates: default_always_show_candidates(),
+            expand_candidates: default_expand_candidates(),
             show_panel_image: default_show_panel_image(),
             panel_image_dir: String::new(),
             panel_backdrop: default_panel_backdrop(),
@@ -362,6 +369,9 @@ impl Config {
             if let Ok(value) = reg_get_bool(&key, "AlwaysShowCandidates") {
                 cfg.always_show_candidates = value;
             }
+            if let Ok(value) = reg_get_bool(&key, "ExpandCandidates") {
+                cfg.expand_candidates = value;
+            }
             if let Ok(value) = reg_get_bool(&key, "ShowPanelImage") {
                 cfg.show_panel_image = value;
             }
@@ -536,6 +546,7 @@ impl Config {
             "AlwaysShowCandidates",
             chewing_tsf.always_show_candidates,
         );
+        let _ = reg_set_bool(&key, "ExpandCandidates", chewing_tsf.expand_candidates);
         let _ = reg_set_bool(&key, "ShowPanelImage", chewing_tsf.show_panel_image);
         let _ = key.set_string("PanelImageDir", &chewing_tsf.panel_image_dir);
         let _ = key.set_string("PanelBackdrop", &chewing_tsf.panel_backdrop);
@@ -832,6 +843,7 @@ mod test {
     #[test]
     fn panel_options_round_trip_and_default_for_older_configs() {
         let cfg = ChewingTsfConfig {
+            expand_candidates: false,
             show_panel_image: false,
             panel_image_dir: r"D:\圖".into(),
             panel_backdrop: "acrylic".into(),
@@ -842,11 +854,17 @@ mod test {
             serde_json::from_value::<ChewingTsfConfig>(value.clone()).unwrap(),
             cfg
         );
-        for key in ["show_panel_image", "panel_image_dir", "panel_backdrop"] {
+        for key in [
+            "expand_candidates",
+            "show_panel_image",
+            "panel_image_dir",
+            "panel_backdrop",
+        ] {
             value.as_object_mut().unwrap().remove(key);
         }
         let legacy: ChewingTsfConfig = serde_json::from_value(value).unwrap();
         assert_eq!(legacy, ChewingTsfConfig::default());
+        assert!(legacy.expand_candidates);
         assert!(legacy.show_panel_image);
         assert!(legacy.panel_image_dir.is_empty());
         assert_eq!(legacy.panel_backdrop, "translucent");

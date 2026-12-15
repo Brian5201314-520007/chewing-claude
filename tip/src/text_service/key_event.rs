@@ -15,6 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SystemKeyboardEvent {
     pub(super) vk: u16,
+    pub(super) repeat: bool,
     pub(super) scan_code: u16,
     pub(super) ascii_code: u8,
     pub(super) key_state: [u8; 256],
@@ -55,6 +56,7 @@ impl SystemKeyboardEvent {
         }
         SystemKeyboardEvent {
             vk,
+            repeat: lparam & (1 << 30) != 0,
             scan_code,
             ascii_code: code,
             key_state,

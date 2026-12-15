@@ -15,6 +15,7 @@ use taffy::{
     Position,
     geometry::{Rect, Size},
     prelude::{Style, auto, length},
+    tree::NodeId,
 };
 use windows::Win32::{
     Foundation::{GENERIC_READ, HWND},
@@ -42,8 +43,8 @@ use windows_core::HSTRING;
 use windows_numerics::Matrix3x2;
 
 use super::{
-    FrameGeometry, HIGHLIGHT_PAD_X, HIGHLIGHT_PAD_Y, MARGIN, Model, Panel, Scene, TextMeasurer,
-    TextStyle, UiTree, render,
+    Columns, FrameGeometry, HIGHLIGHT_PAD_X, HIGHLIGHT_PAD_Y, MARGIN, Model, Panel, Scene,
+    TextMeasurer, TextStyle, UiTree, render,
 };
 
 const IDLE: u8 = 10;
@@ -293,23 +294,65 @@ impl Images {
         true
     }
 
-    pub(super) fn scene(
+    fn image_panel(
         &self,
         model: &Model,
-        dir: &str,
-        factory: &IDWriteFactory1,
+        layout: &Layout,
         target: &ID2D1DeviceContext,
         hwnd: HWND,
         dpi: f32,
-    ) -> Result<Option<Scene>> {
-        let dir = match image_dir(dir) {
+    ) -> Option<Panel> {
+        let dir = match image_dir(model.image_dir.as_deref()?) {
             Ok(path) => path,
             Err(err) => {
                 report_once(Path::new("panel"), &err);
-                return Ok(None);
+                return None;
             }
         };
-        let mut measurer = TextMeasurer::new(factory);
+        let size = layout.pixels(dpi);
+        let index = panel_image_index(
+            model.selecting,
+            model.use_cursor,
+            model.current_sel,
+            model.items.len(),
+        );
+        let load = |index: u8| {
+            let path = dir.join(format!("{index}.png"));
+            cached_bitmap(&path, size)
+                .and_then(|bitmap| self.brush(target, &bitmap))
+                .inspect_err(|err| report_once(&path, err))
+                .ok()
+        };
+        let brush = load(index).or_else(|| if index != IDLE { load(IDLE) } else { None })?;
+
+        let mut panel = Panel::message_box(model.bg_color, model.border_color);
+        if model.panel_backdrop != "acrylic" {
+            self.disable_acrylic(hwnd);
+        }
+        panel.fill.a = match model.panel_backdrop.as_str() {
+            "solid" => 1.0,
+            "acrylic" if self.enable_acrylic(hwnd) => {
+                panel.shadow = None;
+                0.6
+            }
+            _ => 0.92,
+        };
+        let bleed = panel.bleed();
+        let transform = Matrix3x2::scale(
+            layout.image_width / size.0 as f32,
+            layout.height / size.1 as f32,
+        ) * Matrix3x2::translation(bleed + layout.left, bleed);
+        unsafe { brush.SetTransform(&transform) };
+        panel.image = Some(brush);
+        Some(panel)
+    }
+
+    fn vertical_nodes(
+        model: &Model,
+        measurer: &mut TextMeasurer,
+        tree: &mut UiTree,
+        children: &mut Vec<NodeId>,
+    ) -> Result<Layout> {
         let family = model.font_family.to_string();
         let style = TextStyle::new(&family, model.font_size, model.fg_color);
         let (four_chars, mut line_height) = measurer.measure_text("國國國國", &style)?;
@@ -332,55 +375,12 @@ impl Images {
             four_chars,
             widest,
         );
-        let size = layout.pixels(dpi);
-        let index = panel_image_index(
-            model.selecting,
-            model.use_cursor,
-            model.current_sel,
-            model.items.len(),
-        );
-        let load = |index: u8| {
-            let path = dir.join(format!("{index}.png"));
-            cached_bitmap(&path, size)
-                .and_then(|bitmap| self.brush(target, &bitmap))
-                .inspect_err(|err| report_once(&path, err))
-                .ok()
-        };
-        let Some(brush) = load(index).or_else(|| if index != IDLE { load(IDLE) } else { None })
-        else {
-            return Ok(None);
-        };
-
-        let mut panel = Panel::message_box(model.bg_color, model.border_color);
-        if model.panel_backdrop != "acrylic" {
-            self.disable_acrylic(hwnd);
-        }
-        panel.fill.a = match model.panel_backdrop.as_str() {
-            "solid" => 1.0,
-            "acrylic" if self.enable_acrylic(hwnd) => {
-                panel.shadow = None;
-                0.6
-            }
-            _ => 0.92,
-        };
-        let bleed = panel.bleed();
-        let transform = Matrix3x2::scale(
-            layout.image_width / size.0 as f32,
-            layout.height / size.1 as f32,
-        ) * Matrix3x2::translation(bleed + layout.left, bleed);
-        unsafe { brush.SetTransform(&transform) };
-        panel.image = Some(brush);
-
-        let mut tree = UiTree::new();
-        // Keep the fractional row centers until Direct2D maps DIPs to device pixels.
-        tree.disable_rounding();
-        let mut children = Vec::with_capacity(2 * rows.len() + 2);
         for (i, (label, lh, text, th)) in rows.into_iter().enumerate() {
             let center = layout.center(i);
             let selected = model.use_cursor && model.current_sel == i;
             if selected {
                 children.push(render::panel_node(
-                    &mut tree,
+                    tree,
                     at(
                         HIGHLIGHT_PAD_X,
                         center - layout.row / 2.0 + HIGHLIGHT_PAD_Y,
@@ -398,14 +398,14 @@ impl Images {
             };
             let key_color = if selected { fg } else { model.selkey_color };
             children.push(render::text_node(
-                &mut tree,
+                tree,
                 at(MARGIN, center - lh / 2.0, layout.label, lh),
                 label,
                 TextStyle::new(&family, model.font_size, key_color),
             )?);
             let x = MARGIN + layout.label + LABEL_GAP;
             children.push(render::text_node(
-                &mut tree,
+                tree,
                 at(x, center - th / 2.0, layout.left - x - MARGIN, th),
                 text,
                 TextStyle::new(&family, model.font_size, fg),
@@ -415,11 +415,161 @@ impl Images {
         let page = format!("{} / {}", model.current_page, model.total_page);
         let (w, h) = measurer.measure_text(&page, &page_style)?;
         children.push(render::text_node(
-            &mut tree,
+            tree,
             at((layout.left - w) / 2.0, 9.9 * layout.row - h / 2.0, w, h),
             page,
             page_style,
         )?);
+        Ok(layout)
+    }
+
+    fn expanded_nodes(
+        model: &Model,
+        columns: &Columns,
+        measurer: &mut TextMeasurer,
+        tree: &mut UiTree,
+        children: &mut Vec<NodeId>,
+    ) -> Result<Layout> {
+        const GAP: f32 = 14.0;
+        const PAD: f32 = 5.0;
+        let family = model.font_family.to_string();
+        let style = TextStyle::new(&family, model.font_size, model.fg_color);
+        let mut line_height = measurer.measure_text("國國國國", &style)?.1;
+        let mut label_width = measurer.measure_text("9.", &style)?.0;
+        let mut labels = Vec::new();
+        for &key in &model.selkeys {
+            let label = format!("{}.", char::from_u32(key as u32).unwrap_or('?'));
+            let (w, h) = measurer.measure_text(&label, &style)?;
+            label_width = label_width.max(w);
+            line_height = line_height.max(h);
+            labels.push((label, h));
+        }
+
+        let mut pages = Vec::new();
+        for items in columns.visible() {
+            let mut width = 0.0_f32;
+            let mut rows = Vec::with_capacity(items.len());
+            for text in items {
+                let (w, h) = measurer.measure_text(text, &style)?;
+                width = width.max(w);
+                line_height = line_height.max(h);
+                rows.push((text, h));
+            }
+            pages.push((width, rows));
+        }
+        let mut layout = Layout::new(model.font_size, line_height, label_width, 0.0, 0.0);
+        // Keep the footer clear for configurations with a tenth selection key.
+        let row = layout.row * 9.0 / labels.len().max(9) as f32;
+        let center = |i: usize| (i + 1) as f32 * row;
+        for (i, (label, h)) in labels.into_iter().enumerate() {
+            children.push(render::text_node(
+                tree,
+                at(MARGIN, center(i) - h / 2.0, label_width, h),
+                label,
+                TextStyle::new(&family, model.font_size, model.selkey_color),
+            )?);
+        }
+
+        let mut footer = Vec::new();
+        if columns.first > 0 {
+            footer.push(("‹".to_string(), MARGIN + label_width / 2.0, false));
+        }
+        let more = columns.first + pages.len() < model.total_page as usize;
+        let mut x = MARGIN + label_width + GAP;
+        for (offset, (width, rows)) in pages.into_iter().enumerate() {
+            let page = columns.first + offset + 1;
+            let active = page == model.current_page as usize;
+            if active {
+                let mut strip = Panel::highlight(model.highlight_bg_color);
+                strip.fill.a = 0.15;
+                strip.corner_radius = PAD;
+                children.push(render::panel_node(
+                    tree,
+                    at(x - PAD, row / 2.0, width + 2.0 * PAD, 9.0 * layout.row),
+                    &[],
+                    Some(strip),
+                )?);
+                let mut highlight = Panel::highlight(model.highlight_bg_color);
+                highlight.corner_radius = PAD;
+                children.push(render::panel_node(
+                    tree,
+                    at(
+                        x - PAD,
+                        center(model.current_sel) - row / 2.0 + HIGHLIGHT_PAD_Y,
+                        width + 2.0 * PAD,
+                        row - 2.0 * HIGHLIGHT_PAD_Y,
+                    ),
+                    &[],
+                    Some(highlight),
+                )?);
+            }
+            for (i, (text, h)) in rows.into_iter().enumerate() {
+                let color = if active && i == model.current_sel {
+                    model.highlight_fg_color
+                } else {
+                    model.fg_color
+                };
+                children.push(render::text_node(
+                    tree,
+                    at(x, center(i) - h / 2.0, width, h),
+                    text,
+                    TextStyle::new(&family, model.font_size, color),
+                )?);
+            }
+            footer.push((page.to_string(), x + width / 2.0, active));
+            x += width + GAP;
+        }
+        layout.left = x - GAP + MARGIN;
+        if more {
+            footer.push(("›".to_string(), layout.left, false));
+            layout.left += MARGIN;
+        }
+        for (text, x, active) in footer {
+            let mut color = model.fg_color;
+            color.a *= 0.65;
+            if active {
+                color = model.highlight_bg_color;
+            }
+            let style = TextStyle::new(&family, model.font_size / 1.5, color);
+            let (w, h) = measurer.measure_text(&text, &style)?;
+            children.push(render::text_node(
+                tree,
+                at(x - w / 2.0, 9.9 * layout.row - h / 2.0, w, h),
+                text,
+                style,
+            )?);
+        }
+        Ok(layout)
+    }
+
+    pub(super) fn scene(
+        &self,
+        model: &Model,
+        factory: &IDWriteFactory1,
+        target: &ID2D1DeviceContext,
+        hwnd: HWND,
+        dpi: f32,
+    ) -> Result<Option<Scene>> {
+        let mut measurer = TextMeasurer::new(factory);
+        let mut tree = UiTree::new();
+        // Keep the fractional row centers until Direct2D maps DIPs to device pixels.
+        tree.disable_rounding();
+        let mut children = Vec::new();
+        let mut layout = if let Some(columns) = &model.columns {
+            Self::expanded_nodes(model, columns, &mut measurer, &mut tree, &mut children)?
+        } else {
+            Self::vertical_nodes(model, &mut measurer, &mut tree, &mut children)?
+        };
+        let panel = match self.image_panel(model, &layout, target, hwnd, dpi) {
+            Some(panel) => panel,
+            None if model.columns.is_some() => {
+                self.disable_acrylic(hwnd);
+                layout.image_width = 0.0;
+                Panel::message_box(model.bg_color, model.border_color)
+            }
+            None => return Ok(None),
+        };
+        let bleed = panel.bleed();
         let width = layout.left + layout.image_width;
         let boxed = render::panel_node(
             &mut tree,
