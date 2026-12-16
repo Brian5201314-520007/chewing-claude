@@ -13,7 +13,7 @@
 ## 安裝
 
 1. 到 Releases 下載安裝檔，或照下方原版說明自行建置。安裝檔沒有數位簽章，Windows 會顯示「未知的發行者」。
-2. 把 `assets/panel` 裡的 `1.png`～`10.png` 複製到新酷音使用者資料夾裡的 `panel` 資料夾。使用者資料夾是 `%USERPROFILE%\Chewing`；沒有這個資料夾的話，是舊版的 `%APPDATA%\Chewing`。
+2. 把 `assets/panel` 裡的 `1.png`～`10.png` 複製到新酷音使用者資料夾裡的 `panel` 資料夾。使用者資料夾是 `%USERPROFILE%\Chewing`；沒有這個資料夾的話，是舊版的 `%APPDATA%\Chewing`。請用檔案總管複製：有些從 Microsoft Store 安裝的程式寫進 `AppData` 的檔案，會被 Windows 轉存到那個程式自己的空間，其他程式讀不到。
 3. 沒放圖片也能正常使用，只是不會顯示右側的插圖。
 4. 照下面「使用教學」的第一段調整設定。
 
@@ -72,19 +72,33 @@
 - 左邊 15% 寬的區域會淡出、和清單融在一起，那裡只放伸過來的手，背景接近白色。
 - 一定要是 PNG，檔名要完全一樣。某一張讀不到時會改用 `10.png`；`10.png` 也讀不到，就退回沒有圖片的清單。
 
-想準備好幾套圖輪流換，可以把設定 `panel_image_dir` 指到別的資料夾。
+想準備好幾套圖輪流換，可以把設定 `PanelImageDir` 指到別的資料夾（見「進階設定」）。
 
 ## 進階設定
 
-下面這些是這個改版新增的設定，設定程式的介面裡還沒有，可以寫在 `tsf_config.toml`，或寫在登錄檔 `HKCU\Software\ChewingTextService`：
+下面這些是這個改版新增的設定，設定程式的介面裡還沒有，要寫在登錄檔 `HKCU\Software\ChewingTextService`。改完切到別的視窗再切回來，或重開那個程式，就會生效。
 
-| 設定（TOML） | 登錄檔名稱 | 預設 | 說明 |
+| 登錄檔名稱 | 類型 | 預設 | 說明 |
 |---|---|---|---|
-| `always_show_candidates` | `AlwaysShowCandidates` | `true` | 清單常駐 |
-| `show_panel_image` | `ShowPanelImage` | `true` | 右側圖片面板 |
-| `panel_image_dir` | `PanelImageDir` | 空白（使用者資料夾裡的 `panel`） | 圖片資料夾 |
-| `panel_backdrop` | `PanelBackdrop` | `translucent` | 面板底色：`translucent`、`acrylic`、`solid` |
-| `expand_candidates` | `ExpandCandidates` | `true` | 多欄展開 |
+| `AlwaysShowCandidates` | DWORD（1 開、0 關） | 1 | 清單常駐 |
+| `ShowPanelImage` | DWORD（1 開、0 關） | 1 | 右側圖片面板 |
+| `PanelImageDir` | 字串 | 空白（使用者資料夾裡的 `panel`） | 圖片資料夾 |
+| `PanelBackdrop` | 字串 | `translucent` | 面板底色：`translucent`（半透明）、`acrylic`（Windows 11 毛玻璃）、`solid`（不透明） |
+| `ExpandCandidates` | DWORD（1 開、0 關） | 1 | 多欄展開 |
+
+例如在 PowerShell 把面板改成毛玻璃：
+
+```powershell
+New-ItemProperty -Path 'HKCU:\Software\ChewingTextService' -Name 'PanelBackdrop' -Value 'acrylic' -PropertyType String -Force
+```
+
+把 `PanelImageDir` 指到自訂資料夾時，開始選單的搜尋框這類「沙盒」程式預設讀不到那個資料夾，會退回沒有圖片的清單。要讓它們也看得到，在 PowerShell 開放讀取權限（只能讀，不能修改或刪除）：
+
+```powershell
+icacls "你的圖片資料夾" /grant "*S-1-15-2-1:(OI)(CI)RX" "*S-1-15-2-2:(OI)(CI)RX"
+```
+
+要收回權限，把 `/grant` 那段換成 `/remove "*S-1-15-2-1" "*S-1-15-2-2"`。
 
 ## 授權
 
